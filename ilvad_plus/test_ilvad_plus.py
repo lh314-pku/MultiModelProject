@@ -58,9 +58,16 @@ class TestUnifiedEvaluator(unittest.TestCase):
 class TestDecisionMaskLogic(unittest.TestCase):
     def test_surface_word_classification(self):
         # Load COCO synonyms directly without importing torch
-        syn_path = THIS_DIR / "vendor" / "eval" / "synonyms.txt"
-        if not syn_path.exists():
-            syn_path = THIS_DIR.parent / "shared" / "eval" / "synonyms.txt"
+        syn_path = None
+        for cand in (
+            THIS_DIR / "vendor" / "eval" / "synonyms.txt",
+            THIS_DIR.parent / "official" / "eval" / "synonyms.txt",
+            THIS_DIR.parent / "shared" / "eval" / "synonyms.txt",
+            Path("eval/synonyms.txt"),
+        ):
+            if cand.exists():
+                syn_path = cand
+                break
         coco_words = set()
         if syn_path.exists():
             for line in syn_path.read_text(encoding="utf-8").splitlines():

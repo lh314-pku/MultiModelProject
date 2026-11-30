@@ -184,7 +184,7 @@ def apply_visual_tilting_row(
     if tilting_mode == "exp_mp":
         q_vis = solve_perplexity_capped_weights(p_base, s_f, alpha=alpha, perp_floor_ratio=0.0)
         new_vis_dist = q_vis
-    elif tilting_mode == "bounded_mp":
+    elif tilting_mode in ("bounded_mp", "bounded_cap"):
         q_vis = solve_perplexity_capped_weights(
             p_base, s_f, alpha=alpha, perp_floor_ratio=perp_floor_ratio
         )
@@ -194,8 +194,17 @@ def apply_visual_tilting_row(
     else:
         raise ValueError(f"Unknown tilting_mode: {tilting_mode}")
 
-    # Conserve or gently bound total visual mass so text/question mass is NEVER wiped out
-    if abs(vis_mass_gain - 1.0) < 1e-6:
+    # Conserve or cap total visual mass so text/question mass is NEVER wiped out
+    if tilting_mode == "bounded_cap":
+        # Natural mass boost induced by exp(alpha * s_hat), strictly capped at vis_mass_cap
+        # so at alpha=5 full gain is preserved, while at alpha=7.5..20 text keeps >= (1 - vis_mass_cap) mass!
+        log_mult = (float(alpha) * s_f).clamp(max=20.0)
+        raw_boosted_vis = (vis_sel * torch.exp(log_mult).unsqueeze(0)).sum(dim=-1, keepdim=True)
+        m_nat = raw_boosted_vis / (raw_boosted_vis + non_vis_orig).clamp(min=eps)
+        cap_tensor = torch.full_like(m_vis_orig, float(vis_mass_cap))
+        m_vis_target = torch.minimum(m_nat, torch.maximum(m_vis_orig, cap_tensor))
+        m_vis_target = m_vis_target.clamp(max=0.95)
+    elif abs(vis_mass_gain - 1.0) < 1e-6:
         m_vis_target = m_vis_orig
     else:
         cap_tensor = torch.full_like(m_vis_orig, float(vis_mass_cap))
@@ -254,6 +263,7 @@ def load_coco_object_words(synonyms_path: Optional[str] = None) -> Set[str]:
     if synonyms_path is None:
         for cand in (
             _THIS_DIR / "vendor" / "eval" / "synonyms.txt",
+            _THIS_DIR.parent / "official" / "eval" / "synonyms.txt",
             _THIS_DIR.parent / "shared" / "eval" / "synonyms.txt",
             Path("eval/synonyms.txt"),
             _THIS_DIR / "synonyms.txt",
@@ -362,23 +372,30 @@ def build_decision_vocab_mask(
 
 def should_trigger_candidate_gate(
     logits: torch.Tensor,
-    decision_mask: torch.Tensor,
+    decision_mask: Optional[torch.Tensor],
     step: int,
     topk: int = 5,
     rel_prob_floor: float = 0.05,
     entropy_thresh: float = 0.0,
     always_step0: bool = True,
+    gate_mode: str = "vocab",
 ) -> bool:
     """
     Decide from CLEAN greedy logits [1, vocab] whether to invoke transient ILVAD at this step.
-    Triggers if:
-      - step == 0 and always_step0 is True (protects POPE Yes/No & opening visual grounding), OR
-      - Top-K candidates above `rel_prob_floor * max_prob` contain any token in `decision_mask`
-        AND (if entropy_thresh > 0) next-token entropy >= entropy_thresh.
+    Modes:
+      - "all":     Trigger at every step (isolates pure Clean-KV Transient ILVAD).
+      - "entropy": Trigger at step 0 (if always_step0) or whenever H(p_t) >= entropy_thresh.
+      - "vocab":   Trigger at step 0 (if always_step0) or when Top-K candidates hit decision_mask
+                   (and H(p_t) >= entropy_thresh if > 0).
     """
+    if gate_mode == "all":
+        return True
     if step == 0 and always_step0:
         return True
     probs = torch.softmax(logits[0].float(), dim=-1)
+    if gate_mode == "entropy":
+        ent = -(probs * torch.log(probs.clamp(min=1e-12))).sum().item()
+        return ent >= entropy_thresh
     if entropy_thresh > 0.0:
         ent = -(probs * torch.log(probs.clamp(min=1e-12))).sum().item()
         if ent < entropy_thresh:
@@ -617,6 +634,11 @@ def llava_forward_plus(
         if query_attn.shape[-1] > 0 and state.tv_score_index is not None:
             selected_heads_txt = torch.topk(query_attn.sum(dim=-1), num_heads_to_select).indices
             text_mult = state.get_normalized_text_multipliers()
+            # During transient Step B (record_tv=False), Step A already appended the CURRENT token's
+            # score at the tail of tv_score_index. Exclude that tail slot so self-attention on the
+            # current query token is NEVER amplified (matching strict causal history X_<t).
+            if (not state.record_tv) and text_mult is not None and text_mult.numel() >= query_attn.shape[-1]:
+                text_mult = text_mult[: query_attn.shape[-1] - 1]
 
         attn_weights[0, :, -1] = apply_visual_tilting_row(
             row_attn=attn_weights[0, :, -1],
@@ -699,16 +721,36 @@ def crop_cache_inplace(pkv, max_len: int):
     return tuple((k[:, :, :max_len, :], v[:, :, :max_len, :]) for k, v in pkv)
 
 
-def restore_last_kv_slice(pkv, saved_slice: List[Tuple[torch.Tensor, torch.Tensor]]):
+def restore_last_kv_slice(
+    pkv,
+    saved_slice: List[Tuple[torch.Tensor, torch.Tensor]],
+    kv_mix: float = 0.0,
+):
+    """
+    Restore clean KV slice (kv_mix=0.0) or blend Damped/Anchored KV:
+        KV_stored = (1 - kv_mix) * KV_clean + kv_mix * KV_intervened
+    """
+    mix = float(kv_mix)
     if hasattr(pkv, "key_cache"):
         for l_idx, (sk, sv) in enumerate(saved_slice):
-            pkv.key_cache[l_idx][:, :, -1:, :].copy_(sk)
-            pkv.value_cache[l_idx][:, :, -1:, :].copy_(sv)
+            if mix <= 0.0:
+                pkv.key_cache[l_idx][:, :, -1:, :].copy_(sk)
+                pkv.value_cache[l_idx][:, :, -1:, :].copy_(sv)
+            elif mix < 1.0:
+                pkv.key_cache[l_idx][:, :, -1:, :].mul_(mix).add_(sk, alpha=1.0 - mix)
+                pkv.value_cache[l_idx][:, :, -1:, :].mul_(mix).add_(sv, alpha=1.0 - mix)
         return pkv
     out = []
     for (k, v), (sk, sv) in zip(pkv, saved_slice):
-        k_new = torch.cat([k[:, :, :-1, :], sk], dim=-2)
-        v_new = torch.cat([v[:, :, :-1, :], sv], dim=-2)
+        if mix <= 0.0:
+            k_last, v_last = sk, sv
+        elif mix < 1.0:
+            k_last = (1.0 - mix) * sk + mix * k[:, :, -1:, :]
+            v_last = (1.0 - mix) * sv + mix * v[:, :, -1:, :]
+        else:
+            k_last, v_last = k[:, :, -1:, :], v[:, :, -1:, :]
+        k_new = torch.cat([k[:, :, :-1, :], k_last], dim=-2)
+        v_new = torch.cat([v[:, :, :-1, :], v_last], dim=-2)
         out.append((k_new, v_new))
     return tuple(out)
 
@@ -727,13 +769,16 @@ def generate_ilvad_plus(
     gate_rel_prob: float = 0.05,
     entropy_thresh: float = 0.0,
     always_step0: bool = True,
+    gate_mode: str = "vocab",
+    kv_mix: float = -1.0,
 ) -> Tuple[torch.Tensor, dict]:
     """
     Explicit autoregressive greedy decode loop with:
       - Lazy Candidate-Gated Transient ILVAD (if use_candidate_gate=True)
-      - Clean KV Cache restoration (if clean_kv=True)
+      - Clean / Damped KV Cache restoration (kv_mix=0.0 -> pure clean KV, 0<kv_mix<1 -> damped blend, 1.0 -> dirty KV)
     Returns (generated_input_ids, step_stats).
     """
+    eff_kv_mix = (0.0 if clean_kv else 1.0) if kv_mix < 0.0 else max(0.0, min(1.0, float(kv_mix)))
     generated = inputs["input_ids"].clone()
     attn_mask = inputs["attention_mask"].clone()
     pkv = None
@@ -789,6 +834,7 @@ def generate_ilvad_plus(
                     rel_prob_floor=gate_rel_prob,
                     entropy_thresh=entropy_thresh,
                     always_step0=always_step0,
+                    gate_mode=gate_mode,
                 )
 
                 if not trigger:
@@ -800,12 +846,18 @@ def generate_ilvad_plus(
                     state.enabled = True
                     state.record_tv = False
                     if step == 0:
-                        # Clean prefill pkv is untouched when use_cache=False (or overwritten if clean_kv=False)
-                        out_int = model(**inputs, use_cache=(not clean_kv), return_dict=True)
-                        if not clean_kv:
+                        if eff_kv_mix <= 0.0:
+                            # Pure clean KV: pkv from Step A is untouched
+                            out_int = model(**inputs, use_cache=False, return_dict=True)
+                        elif eff_kv_mix >= 1.0:
+                            out_int = model(**inputs, use_cache=True, return_dict=True)
                             pkv = out_int.past_key_values
+                        else:
+                            saved_clean_kv = save_last_kv_slice(pkv)
+                            out_int = model(**inputs, use_cache=True, return_dict=True)
+                            pkv = restore_last_kv_slice(out_int.past_key_values, saved_clean_kv, kv_mix=eff_kv_mix)
                     else:
-                        saved_clean_kv = save_last_kv_slice(pkv) if clean_kv else None
+                        saved_clean_kv = save_last_kv_slice(pkv) if eff_kv_mix < 1.0 else None
                         pkv = crop_cache_inplace(pkv, prev_len)
                         out_int = model(
                             input_ids=next_tok,
@@ -815,8 +867,8 @@ def generate_ilvad_plus(
                             return_dict=True,
                         )
                         pkv = out_int.past_key_values
-                        if clean_kv and saved_clean_kv is not None:
-                            pkv = restore_last_kv_slice(pkv, saved_clean_kv)
+                        if eff_kv_mix < 1.0 and saved_clean_kv is not None:
+                            pkv = restore_last_kv_slice(pkv, saved_clean_kv, kv_mix=eff_kv_mix)
 
                     ilvad_tok = torch.argmax(out_int.logits[:, -1, :], dim=-1, keepdim=True)
                     if ilvad_tok.item() != greedy_tok.item():
@@ -856,7 +908,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--layer_to_enhance", nargs="+", type=int, default=list(range(5, 26)))
 
     # Module 1: Mass-Preserving Bounded Tilting + Sink Filter
-    p.add_argument("--tilting_mode", choices=["official", "exp_mp", "bounded_mp"], default="bounded_mp")
+    p.add_argument("--tilting_mode", choices=["official", "exp_mp", "bounded_mp", "bounded_cap"], default="bounded_cap")
     p.add_argument("--vis_interp", type=float, default=0.85, help="Convex interpolation lambda in [0, 1] for bounded_mp")
     p.add_argument("--vis_mass_gain", type=float, default=1.0, help="1.0 = strict visual mass conservation")
     p.add_argument("--vis_mass_cap", type=float, default=0.85, help="Upper cap on visual mass when vis_mass_gain > 1")
@@ -869,6 +921,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Module 2: Lazy Candidate-Gated Transient ILVAD + Clean KV
     p.add_argument("--candidate_gate", type=int, default=1, help="1 = trigger only on decision-token candidates")
     p.add_argument("--clean_kv", type=int, default=1, help="1 = keep clean un-tilted KV cache on gated steps")
+    p.add_argument("--kv_mix", type=float, default=-1.0, help="Override clean_kv: 0=clean, 0..1=damped blend, 1=dirty")
+    p.add_argument("--gate_mode", choices=["vocab", "entropy", "all"], default="vocab")
     p.add_argument("--gate_vocab_mode", choices=["coco_only", "coco_wn", "content"], default="coco_wn")
     p.add_argument("--gate_topk", type=int, default=5)
     p.add_argument("--gate_rel_prob", type=float, default=0.05)
@@ -892,7 +946,7 @@ def main():
     eos_id = processor.tokenizer.eos_token_id
 
     decision_mask = None
-    if args.candidate_gate:
+    if args.candidate_gate and args.gate_mode == "vocab":
         t0 = time.time()
         decision_mask = build_decision_vocab_mask(
             processor.tokenizer,
@@ -996,6 +1050,8 @@ def main():
                 gate_rel_prob=args.gate_rel_prob,
                 entropy_thresh=args.entropy_thresh,
                 always_step0=bool(args.always_step0),
+                gate_mode=args.gate_mode,
+                kv_mix=args.kv_mix,
             )
             tot_steps += st["steps"]
             tot_on += st["gate_on"]

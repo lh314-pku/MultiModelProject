@@ -1,0 +1,62 @@
+[
+  {
+    "method": "Greedy",
+    "n": 20,
+    "total_tokens": 2476,
+    "avg_tokens": 123.8,
+    "elapsed_sec": 78.32,
+    "sec_per_img": 3.92,
+    "tokens_per_sec": 31.61,
+    "peak_vram_gb": 13.645
+  },
+  {
+    "method": "Official ILVAD",
+    "n": 20,
+    "total_tokens": 2255,
+    "avg_tokens": 112.8,
+    "elapsed_sec": 130.45,
+    "sec_per_img": 6.52,
+    "tokens_per_sec": 17.29,
+    "peak_vram_gb": 14.374
+  },
+  {
+    "method": "ILVAD++ Vocab+CleanKV",
+    "n": 20,
+    "total_tokens": 2510,
+    "avg_tokens": 125.5,
+    "elapsed_sec": 165.78,
+    "sec_per_img": 8.29,
+    "tokens_per_sec": 15.14,
+    "peak_vram_gb": 14.726
+  },
+  {
+    "method": "ILVAD++ Vocab+DirtyKV",
+    "n": 20,
+    "total_tokens": 2105,
+    "avg_tokens": 105.2,
+    "elapsed_sec": 127.8,
+    "sec_per_img": 6.39,
+    "tokens_per_sec": 16.47,
+    "peak_vram_gb": 14.374
+  },
+  {
+    "method": "ILVAD++ All+KVMix0.5",
+    "n": 20,
+    "total_tokens": 2312,
+    "avg_tokens": 115.6,
+    "elapsed_sec": 221.07,
+    "sec_per_img": 11.05,
+    "tokens_per_sec": 10.46,
+    "peak_vram_gb": 14.74
+  },
+  {
+    "method": "ASCD (exact)",
+    "n": 20,
+    "total_tokens": 2339,
+    "avg_tokens": 117.0,
+    "elapsed_sec": 160.25,
+    "sec_per_img": 8.01,
+    "tokens_per_sec": 14.6,
+    "peak_vram_gb": 14.337
+  }
+]

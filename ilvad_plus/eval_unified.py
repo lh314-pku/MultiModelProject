@@ -245,13 +245,25 @@ class OfficialChairEvaluator:
         self.coco_ann_dir = coco_ann_dir
         self.allow_val_only = allow_val_only
 
-        # Ensure tokenizer exists
+        # Ensure tokenizer exists; fall back to built-in pure-Python TreebankWordTokenizer if punkt is absent
         try:
             nltk.word_tokenize("a dog on a bench.")
-        except LookupError as e:
-            raise RuntimeError(
-                "NLTK punkt tokenizer not found. Run: python -c \"import nltk; nltk.download('punkt'); nltk.download('punkt_tab')\""
-            ) from e
+            self._word_tokenize = nltk.word_tokenize
+            self.tok_backend = "nltk.punkt"
+        except LookupError:
+            from nltk.tokenize import TreebankWordTokenizer
+
+            _tb = TreebankWordTokenizer()
+
+            def _fallback_wt(s: str) -> List[str]:
+                out = []
+                for sent in re.split(r"(?<=[.!?])\s+", s.strip()):
+                    if sent:
+                        out.extend(_tb.tokenize(sent))
+                return out
+
+            self._word_tokenize = _fallback_wt
+            self.tok_backend = "nltk.TreebankWordTokenizer"
 
         with open(synonyms_path, "r", encoding="utf-8") as f:
             synonyms = [s.strip().split(", ") for s in f.readlines() if s.strip()]
@@ -276,7 +288,7 @@ class OfficialChairEvaluator:
         self.mode = "uninitialized"
 
     def caption_to_words(self, caption: str) -> Tuple[List[str], List[str]]:
-        words = self.nltk.word_tokenize(caption.lower())
+        words = self._word_tokenize(caption.lower())
         p = self.inflect_engine
         words = [p.singular_noun(w) if p.singular_noun(w) else w for w in words]
 
@@ -466,6 +478,7 @@ def default_synonyms_path() -> str:
     here = Path(__file__).resolve().parent
     candidates = [
         here / "vendor" / "eval" / "synonyms.txt",
+        here.parent / "official" / "eval" / "synonyms.txt",
         here.parent / "shared" / "eval" / "synonyms.txt",
         here / "synonyms.txt",
         Path("eval/synonyms.txt"),
