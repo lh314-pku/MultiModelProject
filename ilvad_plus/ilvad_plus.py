@@ -370,6 +370,53 @@ def build_decision_vocab_mask(
     return mask
 
 
+def eval_candidate_gate_and_entropy(
+    logits: torch.Tensor,
+    decision_mask: Optional[torch.Tensor],
+    step: int,
+    topk: int = 5,
+    rel_prob_floor: float = 0.05,
+    entropy_thresh: float = 0.0,
+    always_step0: bool = True,
+    gate_mode: str = "vocab",
+) -> Tuple[bool, float, bool]:
+    """
+    Evaluate clean logits [1, vocab] and return (trigger, entropy, vocab_hit).
+    Modes:
+      - "all":             Trigger at every step.
+      - "entropy":         Trigger at step 0 (if always_step0) or whenever H(p_t) >= entropy_thresh.
+      - "vocab":           Trigger at step 0 (if always_step0) or when Top-K candidates hit decision_mask
+                           (and H(p_t) >= entropy_thresh if > 0).
+      - "adaptive_anchor": Unified ILVAD-Anchor gate: trigger when step==0 OR Top-K hits decision_mask
+                           OR H(p_t) >= entropy_thresh (union of entity + planning steps).
+    """
+    probs = torch.softmax(logits[0].float(), dim=-1)
+    ent = -(probs * torch.log(probs.clamp(min=1e-12))).sum().item()
+
+    vocab_hit = False
+    if decision_mask is not None:
+        top_probs, top_ids = torch.topk(probs, k=min(topk, probs.numel()))
+        p_cut = top_probs[0].item() * rel_prob_floor
+        valid_ids = top_ids[top_probs >= p_cut]
+        valid_ids = valid_ids[valid_ids < decision_mask.numel()]
+        if valid_ids.numel() > 0:
+            vocab_hit = bool(decision_mask[valid_ids].any().item())
+
+    if gate_mode in ("all", "ilvad_anchor"):
+        return True, ent, vocab_hit
+    if step == 0 and always_step0:
+        return True, ent, vocab_hit
+    if gate_mode == "entropy":
+        return (ent >= entropy_thresh), ent, vocab_hit
+    if gate_mode == "adaptive_anchor":
+        ent_hit = (entropy_thresh > 0.0 and ent >= entropy_thresh)
+        return (vocab_hit or ent_hit), ent, vocab_hit
+    # default "vocab"
+    if entropy_thresh > 0.0 and ent < entropy_thresh:
+        return False, ent, vocab_hit
+    return vocab_hit, ent, vocab_hit
+
+
 def should_trigger_candidate_gate(
     logits: torch.Tensor,
     decision_mask: Optional[torch.Tensor],
@@ -380,35 +427,10 @@ def should_trigger_candidate_gate(
     always_step0: bool = True,
     gate_mode: str = "vocab",
 ) -> bool:
-    """
-    Decide from CLEAN greedy logits [1, vocab] whether to invoke transient ILVAD at this step.
-    Modes:
-      - "all":     Trigger at every step (isolates pure Clean-KV Transient ILVAD).
-      - "entropy": Trigger at step 0 (if always_step0) or whenever H(p_t) >= entropy_thresh.
-      - "vocab":   Trigger at step 0 (if always_step0) or when Top-K candidates hit decision_mask
-                   (and H(p_t) >= entropy_thresh if > 0).
-    """
-    if gate_mode == "all":
-        return True
-    if step == 0 and always_step0:
-        return True
-    probs = torch.softmax(logits[0].float(), dim=-1)
-    if gate_mode == "entropy":
-        ent = -(probs * torch.log(probs.clamp(min=1e-12))).sum().item()
-        return ent >= entropy_thresh
-    if entropy_thresh > 0.0:
-        ent = -(probs * torch.log(probs.clamp(min=1e-12))).sum().item()
-        if ent < entropy_thresh:
-            return False
-    top_probs, top_ids = torch.topk(probs, k=min(topk, probs.numel()))
-    p_cut = top_probs[0].item() * rel_prob_floor
-    valid_ids = top_ids[top_probs >= p_cut]
-    # Clamp indices in case lm_head vocab > tokenizer vocab
-    in_bounds = valid_ids < decision_mask.numel()
-    valid_ids = valid_ids[in_bounds]
-    if valid_ids.numel() == 0:
-        return False
-    return bool(decision_mask[valid_ids].any().item())
+    trig, _, _ = eval_candidate_gate_and_entropy(
+        logits, decision_mask, step, topk, rel_prob_floor, entropy_thresh, always_step0, gate_mode
+    )
+    return trig
 
 
 # ---------------------------------------------------------------------------
@@ -771,20 +793,46 @@ def generate_ilvad_plus(
     always_step0: bool = True,
     gate_mode: str = "vocab",
     kv_mix: float = -1.0,
+    anchor_href: float = 0.6,
+    step0_clean_kv: bool = True,
+    repeat_guard_n: int = 0,
 ) -> Tuple[torch.Tensor, dict]:
     """
     Explicit autoregressive greedy decode loop with:
       - Lazy Candidate-Gated Transient ILVAD (if use_candidate_gate=True)
-      - Clean / Damped KV Cache restoration (kv_mix=0.0 -> pure clean KV, 0<kv_mix<1 -> damped blend, 1.0 -> dirty KV)
+      - Clean / Damped / Adaptive-Anchored KV Cache restoration:
+          * kv_mix=0.0 -> pure clean KV
+          * 0 < kv_mix < 1 -> damped blend
+          * kv_mix=1.0 -> dirty KV
+          * gate_mode="adaptive_anchor": unified adaptive lambda_t in [0, kv_mix] with:
+              - step-0 clean KV (if step0_clean_kv=True) to prevent POPE early-stopping
+              - entropy-scaled anchoring lambda_t = kv_mix * min(1, H_t / anchor_href)
+              - zero-cost n-gram repeat guard (if repeat_guard_n > 1) that zeroes lambda_t
+                on repeated prefixes and rejects repeat-inducing Step-B flips
     Returns (generated_input_ids, step_stats).
     """
-    eff_kv_mix = (0.0 if clean_kv else 1.0) if kv_mix < 0.0 else max(0.0, min(1.0, float(kv_mix)))
+    base_kv_mix = (0.0 if clean_kv else 1.0) if kv_mix < 0.0 else max(0.0, min(1.0, float(kv_mix)))
+    is_adaptive = (gate_mode == "adaptive_anchor")
+    is_ilvad_anchor = (gate_mode == "ilvad_anchor")
+    rg_n = int(repeat_guard_n) if repeat_guard_n and repeat_guard_n > 1 else 0
+
     generated = inputs["input_ids"].clone()
     attn_mask = inputs["attention_mask"].clone()
     pkv = None
     next_tok = None
 
-    stats = {"steps": 0, "gate_on": 0, "gate_off": 0, "token_flips": 0}
+    gen_ids: List[int] = []
+    seen_ngrams: Set[Tuple[int, ...]] = set()
+    seen_prefixes: Set[Tuple[int, ...]] = set()
+
+    stats = {
+        "steps": 0,
+        "gate_on": 0,
+        "gate_off": 0,
+        "token_flips": 0,
+        "repeat_guard_hits": 0,
+        "kv_mix_sum": 0.0,
+    }
 
     with ctx as state:
         for step in range(max_new_tokens):
@@ -807,6 +855,7 @@ def generate_ilvad_plus(
                 pkv = out.past_key_values
                 next_tok = torch.argmax(out.logits[:, -1, :], dim=-1, keepdim=True)
                 stats["gate_on"] += 1
+                stats["kv_mix_sum"] += 1.0
             else:
                 # Step A: Clean (un-intervened) forward pass -> clean logits & clean KV
                 prev_len = get_cache_seq_len(pkv) if pkv is not None else 0
@@ -825,8 +874,9 @@ def generate_ilvad_plus(
                 pkv = out_clean.past_key_values
                 logits_clean = out_clean.logits[:, -1, :]
                 greedy_tok = torch.argmax(logits_clean, dim=-1, keepdim=True)
+                greedy_id = greedy_tok.item()
 
-                trigger = should_trigger_candidate_gate(
+                trigger, ent, _ = eval_candidate_gate_and_entropy(
                     logits_clean,
                     decision_mask=decision_mask,
                     step=step,
@@ -837,27 +887,59 @@ def generate_ilvad_plus(
                     gate_mode=gate_mode,
                 )
 
+                # Zero-cost repeat-risk inspection on generated history
+                prefix = tuple(gen_ids[-(rg_n - 1):]) if (rg_n > 1 and len(gen_ids) >= rg_n - 1) else None
+                in_repeat_prefix = (prefix is not None and prefix in seen_prefixes)
+                greedy_repeats = (prefix is not None and (prefix + (greedy_id,)) in seen_ngrams)
+
                 if not trigger:
                     next_tok = greedy_tok
                     stats["gate_off"] += 1
                 else:
                     stats["gate_on"] += 1
+                    # Determine per-step KV anchoring weight lambda_t
+                    if is_adaptive:
+                        if step == 0 and step0_clean_kv:
+                            step_kv_mix = 0.0
+                        elif in_repeat_prefix or greedy_repeats:
+                            step_kv_mix = 0.0
+                            stats["repeat_guard_hits"] += 1
+                        else:
+                            scale = min(1.0, ent / max(anchor_href, 1e-6))
+                            step_kv_mix = base_kv_mix * scale
+                    elif is_ilvad_anchor:
+                        # Unified ILVAD-Anchor*: Step-0 Clean KV + Damped KV (lambda=base_kv_mix) + Repeat Guard
+                        if step == 0 and step0_clean_kv:
+                            step_kv_mix = 0.0
+                        elif rg_n > 1 and (in_repeat_prefix or greedy_repeats):
+                            step_kv_mix = 0.0
+                            stats["repeat_guard_hits"] += 1
+                        else:
+                            step_kv_mix = base_kv_mix
+                    else:
+                        step_kv_mix = base_kv_mix
+                        if rg_n > 1 and (in_repeat_prefix or greedy_repeats):
+                            step_kv_mix = 0.0
+                            stats["repeat_guard_hits"] += 1
+
                     # Step B: Single transient intervened forward pass on the exact same input
                     state.enabled = True
                     state.record_tv = False
+                    saved_clean_kv = None
                     if step == 0:
-                        if eff_kv_mix <= 0.0:
-                            # Pure clean KV: pkv from Step A is untouched
+                        if step_kv_mix <= 0.0:
                             out_int = model(**inputs, use_cache=False, return_dict=True)
-                        elif eff_kv_mix >= 1.0:
+                        elif step_kv_mix >= 1.0:
                             out_int = model(**inputs, use_cache=True, return_dict=True)
                             pkv = out_int.past_key_values
                         else:
                             saved_clean_kv = save_last_kv_slice(pkv)
                             out_int = model(**inputs, use_cache=True, return_dict=True)
-                            pkv = restore_last_kv_slice(out_int.past_key_values, saved_clean_kv, kv_mix=eff_kv_mix)
+                            pkv = restore_last_kv_slice(out_int.past_key_values, saved_clean_kv, kv_mix=step_kv_mix)
                     else:
-                        saved_clean_kv = save_last_kv_slice(pkv) if eff_kv_mix < 1.0 else None
+                        # Always save clean slice if step_kv_mix < 1 OR repeat_guard may reject a flip
+                        need_clean_backup = (step_kv_mix < 1.0) or (rg_n > 1)
+                        saved_clean_kv = save_last_kv_slice(pkv) if need_clean_backup else None
                         pkv = crop_cache_inplace(pkv, prev_len)
                         out_int = model(
                             input_ids=next_tok,
@@ -867,19 +949,41 @@ def generate_ilvad_plus(
                             return_dict=True,
                         )
                         pkv = out_int.past_key_values
-                        if eff_kv_mix < 1.0 and saved_clean_kv is not None:
-                            pkv = restore_last_kv_slice(pkv, saved_clean_kv, kv_mix=eff_kv_mix)
 
                     ilvad_tok = torch.argmax(out_int.logits[:, -1, :], dim=-1, keepdim=True)
-                    if ilvad_tok.item() != greedy_tok.item():
-                        stats["token_flips"] += 1
-                    next_tok = ilvad_tok
+                    ilvad_id = ilvad_tok.item()
+
+                    # Repeat-guard post-check: never let Step-B flip introduce a NEW n-gram loop
+                    ilvad_repeats = (prefix is not None and (prefix + (ilvad_id,)) in seen_ngrams)
+                    if rg_n > 1 and ilvad_repeats and not greedy_repeats:
+                        next_tok = greedy_tok
+                        step_kv_mix = 0.0
+                        stats["repeat_guard_hits"] += 1
+                    else:
+                        if ilvad_id != greedy_id:
+                            stats["token_flips"] += 1
+                        next_tok = ilvad_tok
+
+                    # Apply KV restore/blend for step >= 1 (step == 0 already handled above)
+                    if step > 0 and step_kv_mix < 1.0 and saved_clean_kv is not None:
+                        pkv = restore_last_kv_slice(pkv, saved_clean_kv, kv_mix=step_kv_mix)
+
+                    stats["kv_mix_sum"] += step_kv_mix
+
+            # Update generated history & n-gram sets
+            chosen_id = next_tok.item()
+            if rg_n > 1:
+                if len(gen_ids) >= rg_n - 1:
+                    prev_pref = tuple(gen_ids[-(rg_n - 1):])
+                    seen_prefixes.add(prev_pref)
+                    seen_ngrams.add(prev_pref + (chosen_id,))
+            gen_ids.append(chosen_id)
 
             generated = torch.cat([generated, next_tok], dim=-1)
             ones = torch.ones((1, 1), dtype=attn_mask.dtype, device=attn_mask.device)
             attn_mask = torch.cat([attn_mask, ones], dim=-1)
 
-            if next_tok.item() == eos_token_id:
+            if chosen_id == eos_token_id:
                 break
 
     return generated, stats
@@ -922,7 +1026,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--candidate_gate", type=int, default=1, help="1 = trigger only on decision-token candidates")
     p.add_argument("--clean_kv", type=int, default=1, help="1 = keep clean un-tilted KV cache on gated steps")
     p.add_argument("--kv_mix", type=float, default=-1.0, help="Override clean_kv: 0=clean, 0..1=damped blend, 1=dirty")
-    p.add_argument("--gate_mode", choices=["vocab", "entropy", "all"], default="vocab")
+    p.add_argument("--gate_mode", choices=["vocab", "entropy", "all", "adaptive_anchor", "ilvad_anchor"], default="vocab")
+    p.add_argument("--anchor_href", type=float, default=0.6, help="Reference entropy for adaptive_anchor lambda scaling")
+    p.add_argument("--step0_clean_kv", type=int, default=1, help="1 = keep step-0 prefill KV clean in adaptive_anchor")
+    p.add_argument("--repeat_guard_n", type=int, default=0, help=">1 = n-gram repeat guard (e.g. 4) zeroing KV mix & rejecting repeat flips")
     p.add_argument("--gate_vocab_mode", choices=["coco_only", "coco_wn", "content"], default="coco_wn")
     p.add_argument("--gate_topk", type=int, default=5)
     p.add_argument("--gate_rel_prob", type=float, default=0.05)
@@ -946,7 +1053,7 @@ def main():
     eos_id = processor.tokenizer.eos_token_id
 
     decision_mask = None
-    if args.candidate_gate and args.gate_mode == "vocab":
+    if args.candidate_gate and args.gate_mode in ("vocab", "adaptive_anchor"):
         t0 = time.time()
         decision_mask = build_decision_vocab_mask(
             processor.tokenizer,
@@ -983,7 +1090,8 @@ def main():
     if torch.cuda.is_available() and str(device).startswith("cuda"):
         torch.cuda.reset_peak_memory_stats(device)
 
-    tot_steps = tot_on = tot_off = tot_flips = tot_sinks = 0
+    tot_steps = tot_on = tot_off = tot_flips = tot_sinks = tot_rg = 0
+    tot_kvmix_sum = 0.0
     t_start = time.time()
 
     with open(out_path, "w", encoding="utf-8") as out_f:
@@ -1052,11 +1160,16 @@ def main():
                 always_step0=bool(args.always_step0),
                 gate_mode=args.gate_mode,
                 kv_mix=args.kv_mix,
+                anchor_href=args.anchor_href,
+                step0_clean_kv=bool(args.step0_clean_kv),
+                repeat_guard_n=args.repeat_guard_n,
             )
             tot_steps += st["steps"]
             tot_on += st["gate_on"]
             tot_off += st["gate_off"]
             tot_flips += st["token_flips"]
+            tot_rg += st.get("repeat_guard_hits", 0)
+            tot_kvmix_sum += st.get("kv_mix_sum", 0.0)
 
             gen_answer = processor.batch_decode(seqs, skip_special_tokens=True)[0]
             gen_answer = (
@@ -1083,6 +1196,8 @@ def main():
         "peak_vram_gb": round(peak_vram_gb, 3),
         "gate_on_rate_pct": round(tot_on / max(tot_steps, 1) * 100.0, 2),
         "token_flip_rate_pct": round(tot_flips / max(tot_steps, 1) * 100.0, 2),
+        "repeat_guard_hits": int(tot_rg),
+        "avg_kv_mix": round(tot_kvmix_sum / max(tot_steps, 1), 4),
         "avg_sinks_per_img": round(tot_sinks / max(len(qids), 1), 2),
         "args": vars(args),
     }
